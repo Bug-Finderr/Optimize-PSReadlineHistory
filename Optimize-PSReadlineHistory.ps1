@@ -1,177 +1,46 @@
 <#
 .SYNOPSIS
-    Optimizes your PSReadline history file.
-
-.DESCRIPTION
-    Optimizes your PSReadline history file by removing duplicate entries and filtering out commands 
-    that do not meet a minimum length requirement.
-    
-    Original GitHub gist: https://gist.github.com/rkeithhill/4099bfd8420eed0e6dbc
-    Original author: @rkeithhill
-    Rework by: @Bug-Finderr
+    Removes duplicate and short commands from the PSReadLine history file, keeping the latest copy of each.
+    Based on https://gist.github.com/rkeithhill/4099bfd8420eed0e6dbc by @rkeithhill.
 #>
-[CmdletBinding(SupportsShouldProcess = $true)]
+[CmdletBinding(SupportsShouldProcess)]
 param(
-    # Path to the PSReadline history file to optimize.
-    [Parameter()]
-    [string]
-    $HistoryPath,
-
-    # If specified, commands with a length less than this value will be removed.
-    [Parameter()]
-    [int]
-    $MinimumCommandLength = 1,
-
-    # If specified, removes leading whitespace from commands or the first line of multiline commands.
-    [Parameter()]
-    [switch]
-    $TrimLeadingWhitespace,
-
-    # If specified, skips the check for running PowerShell hosts.
-    [Parameter()]
-    [switch]
-    $SkipRunningPowerShellCheck
+    [string]$HistoryPath = (Get-PSReadLineOption).HistorySavePath,
+    [int]$MinimumCommandLength = 5
 )
+$ErrorActionPreference = 'Stop'
 
-# Ensure no other PowerShell hosts are running unless the user has explicitly skipped the check.
-if (-not $SkipRunningPowerShellCheck -and ((Get-PSHostProcessInfo | Where-Object ProcessId -ne $pid).Count -gt 0)) {
-    throw "This command can only be run when other PowerShell hosts are not running. Other hosts may have PSReadline loaded."
+$HistoryPath = Convert-Path -LiteralPath $HistoryPath
+$origSize = (Get-Item -LiteralPath $HistoryPath).Length
+
+# PSReadLine saves each line of a multiline command with a trailing backtick.
+$commands = [System.Collections.Generic.List[string]]::new()
+$pending = [System.Text.StringBuilder]::new()
+foreach ($line in Get-Content -LiteralPath $HistoryPath -Encoding UTF8) {
+    $line = $line.TrimEnd()
+    if ($line.EndsWith('`', [System.StringComparison]::Ordinal)) { $null = $pending.AppendLine($line); continue }
+    if ($pending.Length) { $line = $pending.Append($line).ToString(); $null = $pending.Clear() }
+    $commands.Add($line.TrimStart())
 }
-
-if (-not $HistoryPath) {
-    if (Get-Module PSReadline -ErrorAction SilentlyContinue) {
-        $HistoryPath = (Get-PSReadlineOption).HistorySavePath
-        if (-not $SkipRunningPowerShellCheck) {
-            # Only attempt to remove PSReadline if the check is not skipped.
-            Remove-Module PSReadline -Force
-            if (Get-Module PSReadline -ErrorAction SilentlyContinue) {
-                throw "Failed to remove the PSReadline module. This command can only be run when PSReadline is not loaded."
-            }
-        }
-    }
-    else {
-        throw "You must provide a value for the HistoryPath parameter."
-    }
-}
-
-if (![System.IO.Path]::IsPathRooted($HistoryPath)) {
-    $HistoryPath = Convert-Path $HistoryPath
-}
-
-$history = Get-Content -LiteralPath $HistoryPath -Encoding UTF8
-$origFileSize = (Get-Item -LiteralPath $HistoryPath).Length
-
-$strBld = New-Object System.Text.StringBuilder
-$commands = New-Object System.Collections.Generic.List[string] -ArgumentList $history.Length
-$uniqCommands = New-Object System.Collections.Generic.List[string] -ArgumentList $history.Length
 
 $comparer = if ($IsLinux) { [System.StringComparer]::Ordinal } else { [System.StringComparer]::OrdinalIgnoreCase }
-$uniqCommandSet = New-Object System.Collections.Generic.HashSet[string] -ArgumentList $comparer
-
-$numCommands = 0
-$numMinLengthCommandsRemoved = 0
-$numMultilineCommands = 0
-
-$whatIfMsg = if ($PSBoundParameters['WhatIf']) { 'WHAT IF: ' } else { '' }
-$activityMsg = "${whatIfMsg}Optimizing $HistoryPath"
-
-# Process multiline commands in the history file.
-for ($i = 0; $i -lt $history.Count; $i++) {
-    $percentComplete = [int](33 * (($i + 1) / $history.Count))
-    if ($percentComplete % 10 -eq 0) {
-        Write-Progress -Activity $activityMsg -Status "Processing multiline commands" -PercentComplete $percentComplete
-    }
-
-    $line = $history[$i].TrimEnd()
-
-    if ($line[-1] -eq '`') {
-        $null = $strBld.Append($line + [System.Environment]::NewLine)
-    }
-    else {
-        $numCommands++
-
-        if ($strBld.Length -gt 0) {
-            $null = $strBld.Append($line)
-            $commandStr = $strBld.ToString()
-            $null = $strBld.Clear()
-            $numMultilineCommands++
-        }
-        else {
-            $commandStr = $line
-        }
-
-        # Trim leading whitespace if requested.
-        if ($TrimLeadingWhitespace) {
-            $commandStr = $commandStr.TrimStart()
-        }
-
-        # Only add commands that meet the minimum length requirement.
-        if ($commandStr.Length -ge $MinimumCommandLength) {
-            $null = $commands.Add($commandStr)
-        }
-        else {
-            $numMinLengthCommandsRemoved++
-        }
-    }
-}
-
-# Walk the history backwards to preserve the most recent duplicate.
+$seen = [System.Collections.Generic.HashSet[string]]::new($comparer)
+$kept = [System.Collections.Generic.List[string]]::new()
+$short = 0
 for ($i = $commands.Count - 1; $i -ge 0; $i--) {
-    $percentComplete = [int](33 + (33 * ($history.Count - 1 - $i) / $history.Count))
-    if ($percentComplete % 10 -eq 0) {
-        Write-Progress -Activity $activityMsg -Status "Removing duplicate commands" -PercentComplete $percentComplete
-    }
-
-    $commandStr = $commands[$i]
-    if (-not $uniqCommandSet.Contains($commandStr)) {
-        $null = $uniqCommandSet.Add($commandStr)
-        $null = $uniqCommands.Add($commandStr)
-    }
+    if ($commands[$i].Length -lt $MinimumCommandLength) { $short++ }
+    elseif ($seen.Add($commands[$i])) { $kept.Add($commands[$i]) }
 }
+$kept.Reverse()
 
-$uniqCommandSet = $null
-$numUniqCommands = $uniqCommands.Count
-
-if ($PSCmdlet.ShouldProcess($HistoryPath, "Optimize")) {
-    Copy-Item -LiteralPath $HistoryPath "${HistoryPath}.bak"
-    Remove-Item -LiteralPath $HistoryPath
-
-    $utf8NoBom = [System.Text.UTF8Encoding]::new($false, $true)
-    $writer = [System.IO.StreamWriter]::new($HistoryPath, $false, $utf8NoBom)
-    try {
-        for ($i = $uniqCommands.Count - 1; $i -ge 0; $i--) {
-            $percentComplete = [int](66 + (34 * ($uniqCommands.Count - 1 - $i) / $uniqCommands.Count))
-            if ($percentComplete % 25 -eq 0) {
-                Write-Progress -Activity $activityMsg -Status "Saving optimized history" -PercentComplete $percentComplete
-            }
-
-            $line = $uniqCommands[$i]
-            $writer.WriteLine($line)
-        }
-    }
-    finally {
-        if ($writer) { $writer.Dispose() }
-    }
-
-    $newFileSize = (Get-Item -LiteralPath $HistoryPath).Length
+if ($PSCmdlet.ShouldProcess($HistoryPath, 'Remove duplicate and short commands')) {
+    Copy-Item -LiteralPath $HistoryPath "$HistoryPath.bak"
+    [System.IO.File]::WriteAllLines($HistoryPath, $kept, [System.Text.UTF8Encoding]::new($false, $true))
+    $newSize = (Get-Item -LiteralPath $HistoryPath).Length
 }
 else {
-    # Estimate the resulting file size for -WhatIf.
-    $newFileSize = 0
-    foreach ($command in $uniqCommands) {
-        $newFileSize += $command.Length + [System.Environment]::NewLine.Length
-    }
+    $newSize = ($kept | ForEach-Object { [System.Text.Encoding]::UTF8.GetByteCount($_) + [Environment]::NewLine.Length } | Measure-Object -Sum).Sum
 }
 
-# Clear variables.
-$strBld = $commands = $uniqCommands = $null
-
-Write-Host "Removed $($numCommands - $numUniqCommands) duplicate commands."
-if ($MinimumCommandLength -gt 0) {
-    Write-Host "Removed $numMinLengthCommandsRemoved commands with less than $MinimumCommandLength characters."
-}
-Write-Host "Number of commands reduced from $numCommands to $numUniqCommands."
-Write-Host "Number of multiline commands: $numMultilineCommands."
-Write-Host ("History file size reduced from {0:F1} KB to {1:F1} KB." -f ($origFileSize / 1KB), ($newFileSize / 1KB))
-
-Write-Progress -Activity $activityMsg -Completed
+Write-Host "Removed $($commands.Count - $short - $kept.Count) duplicate and $short short commands, $($commands.Count) down to $($kept.Count)."
+Write-Host ('History file {0:F1} KB down to {1:F1} KB.' -f ($origSize / 1KB), ($newSize / 1KB))
